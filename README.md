@@ -119,9 +119,9 @@ RustTube feed
 ```
 
 ```
-Has Billionaire Company Glaze Gone Too Far? - Unknown (SRRTzT0ustI) [2026-09-05]
-How Do Men Rate Themselves 1-100? - Unknown (L2_EiHdtlzs) [2026-09-04]
-How Expensive Can Things Get??? - Unknown (XoNnv-kKLfI) [2026-09-01]
+Has Billionaire Company Glaze Gone Too Far? - Joe Bartolozzi (SRRTzT0ustI) [2026-09-05]
+How Do Men Rate Themselves 1-100? - Joe Bartolozzi (L2_EiHdtlzs) [2026-09-04]
+How Expensive Can Things Get??? - Joe Bartolozzi (XoNnv-kKLfI) [2026-09-01]
 ...
 ```
 
