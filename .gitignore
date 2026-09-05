@@ -1,0 +1,17 @@
+# Cargo build directory
+/target/
+
+# Windows PDB files & MSVC build outputs
+*.pdb
+debug/
+Release/
+
+# Formatting backups & compiler crash reports
+**/*.rs.bk
+rustc-ice-*.txt
+
+# cargo-mutants output directory
+**/mutants.out*/
+
+# JetBrains IDEs (.idea folder)
+.idea/
