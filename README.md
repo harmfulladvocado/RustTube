@@ -201,5 +201,5 @@ This project is licensed under the MIT License. See [LICENSE](./LICENSE) for det
 ## Acknowledgements
 
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) for video extraction
-- [rusty-ytdl](https://github.com/Maki325/rusty-ytdl) for YouTube search
+- [rusty-ytdl](https://github.com/Mithronn/rusty_ytdl) for YouTube search
 - [clap](https://github.com/clap-rs/clap) for CLI argument parsing

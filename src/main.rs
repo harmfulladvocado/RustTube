@@ -175,8 +175,20 @@ async fn main() -> Result<()> {
             if conf.subscriptions.is_empty() {
                 println!("You don't have any subscriptions yet. You can add one by running: RustTube subscribe <channel_id>");
             } else {
-                for sub in &conf.subscriptions {
-                    println!("{}", sub);
+                // Fetch all channel names concurrently
+                let futures: Vec<_> = conf.subscriptions.iter()
+                    .map(|id| {
+                        let id = id.clone();
+                        async move {
+                            let name = api::channel_name(&id).await
+                                .unwrap_or_else(|| "Unknown".to_string());
+                            (name, id)
+                        }
+                    })
+                    .collect();
+                let resolved = futures::future::join_all(futures).await;
+                for (name, id) in resolved {
+                    println!("{} ({})", name, id);
                 }
             }
         }

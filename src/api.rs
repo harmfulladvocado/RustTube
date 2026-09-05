@@ -75,6 +75,26 @@ pub struct ChannelVideo {
     pub published_text: String,
 }
 
+/// Fetches the display name for a single channel ID via its RSS feed.
+/// Returns `None` if the request fails or the name cannot be parsed.
+pub async fn channel_name(channel_id: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .user_agent("Mozilla/5.0")
+        .build()
+        .ok()?;
+
+    let url = format!("https://www.youtube.com/feeds/videos.xml?channel_id={}", channel_id);
+    let text = client.get(&url).send().await.ok()?.text().await.ok()?;
+
+    // The feed formats <author> across multiple lines, so search for <name>
+    // inside the <author> block rather than the concatenated "<author><name>".
+    let author_start = text.find("<author>")?;
+    let author_block = &text[author_start..];
+    let name_start = author_block.find("<name>")? + 6;
+    let name_end = author_block[name_start..].find("</name>")?;
+    Some(author_block[name_start..name_start + name_end].trim().to_string())
+}
+
 pub async fn feed(channel_ids: &[String]) -> Result<Vec<ChannelVideo>> {
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0")
@@ -87,10 +107,13 @@ pub async fn feed(channel_ids: &[String]) -> Result<Vec<ChannelVideo>> {
         if let Ok(res) = client.get(&url).send().await {
             if let Ok(text) = res.text().await {
                 let mut author = "Unknown".to_string();
-                if let Some(author_start) = text.find("<author><name>") {
-                    let rest = &text[author_start + 14..];
-                    if let Some(author_end) = rest.find("</name>") {
-                        author = rest[..author_end].to_string();
+                if let Some(a_start) = text.find("<author>") {
+                    let block = &text[a_start..];
+                    if let Some(n_start) = block.find("<name>") {
+                        let rest = &block[n_start + 6..];
+                        if let Some(n_end) = rest.find("</name>") {
+                            author = rest[..n_end].trim().to_string();
+                        }
                     }
                 }
 

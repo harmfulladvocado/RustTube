@@ -12,3 +12,4 @@ clap = { version = "4.4", features = ["derive"] }
 rusty_ytdl = { version = "0.7", features = ["search"] }
 dirs = "5.0"
 anyhow = "1.0"
+futures = "0.3.34"
