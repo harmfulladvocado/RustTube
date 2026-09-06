@@ -109,14 +109,14 @@ RustTube search "rust programming tutorial"
 ```
 
 ```
-+----+------------------------------------+------------------+-------------+-------+-------+
-| #  | title                              | channel          | id          |  time | views |
-+----+------------------------------------+------------------+-------------+-------+-------+
-|  0 | Rust in 100 Seconds                | Fireship         | 5C_HPTJg1... |  2:33 |  2.4M |
-|  1 | Rust Tutorial Full Course          | freeCodeCamp.org | ypiqVYAjTk... |  ...  |  1.1M |
-...
-+----+------------------------------------+------------------+-------------+-------+-------+
-  Tip: `RustTube play <#>` to stream a result by number.
+╭───┬───────────────────────────────────┬──────────────────┬─────────────┬──────┬───────╮
+│ # │ title                             │ channel           │ id          │ time │ views │
+├───┼───────────────────────────────────┼──────────────────┼─────────────┼──────┼───────┤
+│ 0 │ Rust in 100 Seconds               │ Fireship          │ 5C_HPTJg1x8 │ 2:33 │  2.4M │
+│ 1 │ Rust Tutorial Full Course         │ freeCodeCamp.org  │ ypiqVYAjTk8 │ 1:44 │  1.1M │
+│ 2 │ Learn Rust in 15 Minutes          │ Fireship          │ br3GIIQeefY │ 15:1 │  892K │
+╰───┴───────────────────────────────────┴──────────────────┴─────────────┴──────┴───────╯
+  Tip: `RustTube play <#>` or `download <#>` to use a result by number.
 ```
 
 ```
@@ -134,7 +134,7 @@ RustTube play https://www.youtube.com/watch?v=dQw4w9WgXcQ
 
 ### Video info on play
 
-When `show_info` is on (default), RustTube shows info before launching the player:
+When `show_info` is on (default), RustTube shows info before launching the player. The number of description lines shown is controlled by `desc_lines` (default 3):
 
 ```
   Title:    Rust in 100 Seconds
@@ -144,7 +144,9 @@ When `show_info` is on (default), RustTube shows info before launching the playe
   Views:    2.4M
   Likes:    112K
   Desc:
-    Rust is a memory-safe compiled programming language for building ...
+    Rust is a memory-safe compiled programming language for building
+    reliable and efficient software.
+    In this video we look at why Rust exists and where it fits in.
 ```
 
 ### Search by type
@@ -155,11 +157,27 @@ RustTube search "fireship" --search-type accounts
 RustTube search "rust course" --search-type playlists
 ```
 
+Channel searches show a subscriber count column:
+
+```
+RustTube search --search-type accounts "Fireship"
+```
+
+```
+╭───┬────────────────────┬──────────────────────────┬────────╮
+│ # │ channel            │ id                       │   subs │
+├───┼────────────────────┼──────────────────────────┼────────┤
+│ 0 │ Fireship           │ UCsBjURrPoezykLs9EqgamOA │  3.34M │
+│ 1 │ Fireship Curriculum│ UC-3sNa1PxjOwQiL9OuHqCVw │   112K │
+╰───┴────────────────────┴──────────────────────────┴────────╯
+  Tip: `RustTube sub <#>` to subscribe by number.
+```
+
 ### Subscribe by name or ID
 
 ```
 RustTube subscribe "Fireship"
-RustTube sub UCVjgV3T7WbKRHGEBWYAQbYQ
+RustTube sub UCsBjURrPoezykLs9EqgamOA
 ```
 
 When you give a name, RustTube searches YouTube and confirms the match before saving.
@@ -169,7 +187,7 @@ When you give a name, RustTube searches YouTube and confirms the match before sa
 ```
 RustTube unsubscribe "Fireship"
 RustTube unsub fire
-RustTube unsub UCVjgV3T7WbKRHGEBWYAQbYQ
+RustTube unsub UCsBjURrPoezykLs9EqgamOA
 ```
 
 Partial name matching is case-insensitive. If multiple channels match, they are listed and you are asked to be more specific.
@@ -181,23 +199,39 @@ RustTube subs
 RustTube subscriptions
 ```
 
+```
+╭───┬───────────────────┬──────────────────────────╮
+│ # │ channel           │ id                       │
+├───┼───────────────────┼──────────────────────────┤
+│ 0 │ Fireship          │ UCsBjURrPoezykLs9EqgamOA │
+│ 1 │ Linus Tech Tips   │ UCXuqSBlHAE6Xw-yeJA0Tunw │
+╰───┴───────────────────┴──────────────────────────╯
+  Tip: `RustTube unsub <#>` to remove a subscription by number.
+```
+
 ### Subscription feed
 
 ```
 RustTube feed
 ```
 
+When your feed spans more than one subscribed channel, a `channel` column is included so you can tell results apart:
+
 ```
-   0  2026-09-05  How I built a CLI in Rust  Fireship          xKj3pL...
-   1  2026-09-04  Rust is AMAZING            No Boilerplate    k3a1XV...
-...
-  Tip: `RustTube play <#>` to stream a result by number.
+╭───┬────────────┬───────────────────────────────────────────────┬─────────────────┬─────────────╮
+│ # │ date       │ title                                         │ channel         │ id          │
+├───┼────────────┼───────────────────────────────────────────────┼─────────────────┼─────────────┤
+│ 0 │ 2026-09-05 │ The Best Value Gaming PC I've Ever Seen       │ Linus Tech Tips │ lmLh29LE2W4 │
+│ 1 │ 2026-09-05 │ Has Billionaire Company Glaze Gone Too Far?   │ Joe Bartolozzi  │ SRRTzT0ustI │
+│ 2 │ 2026-09-04 │ How Do Men Rate Themselves 1-100?             │ Joe Bartolozzi  │ L2_EiHdtlzs │
+╰───┴────────────┴───────────────────────────────────────────────┴─────────────────┴─────────────╯
+  Tip: `RustTube play <#>` or `download <#>` to use a result by number.
 ```
 
 ### Feed for a specific channel
 
 ```
-RustTube feed UCVjgV3T7WbKRHGEBWYAQbYQ
+RustTube feed UCsBjURrPoezykLs9EqgamOA
 RustTube feed "Fireship"
 ```
 
@@ -243,11 +277,7 @@ Open an issue first for significant changes so the approach can be discussed bef
 
 ## License
 
-<<<<<<< HEAD
-MIT License. See [LICENSE](./LICENSE) for details.
-=======
-This project is licensed under the GNU General Public License v3.0 . See [LICENSE](./LICENSE) for details.
->>>>>>> 237bb112de4f1a11a6400996acf2f581a3b90262
+This project is licensed under the GNU General Public License v3.0. See [LICENSE](./LICENSE) for details.
 
 ---
 
@@ -256,8 +286,5 @@ This project is licensed under the GNU General Public License v3.0 . See [LICENS
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) for video extraction and URL resolution
 - [rusty-ytdl](https://github.com/Mithronn/rusty_ytdl) for YouTube search
 - [clap](https://github.com/clap-rs/clap) for CLI argument parsing
-<<<<<<< HEAD
 - [ffmpeg](https://ffmpeg.org) for stream merging
 - [MPV](https://mpv.io) and [VLC](https://www.videolan.org/vlc/) for playback
-=======
->>>>>>> 237bb112de4f1a11a6400996acf2f581a3b90262
