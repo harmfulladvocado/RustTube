@@ -4,41 +4,66 @@ use std::process::Stdio;
 use tokio::process::Command;
 
 /// Returns the path to a manually exported cookies.txt if it exists.
-fn cookies_file() -> Option<PathBuf> {
+pub fn cookies_file() -> Option<PathBuf> {
     #[cfg(windows)]
     let base = std::env::var("APPDATA").ok()?;
     #[cfg(not(windows))]
     let base = format!("{}/.config", std::env::var("HOME").ok()?);
 
     let path = PathBuf::from(base).join("RustTube").join("cookies.txt");
-    if path.exists() { Some(path) } else { None }
+    path.exists().then_some(path)
 }
 
-/// Builds the cookie args: uses cookies.txt if present, otherwise passes no cookies.
-fn cookies_arg() -> Vec<String> {
+/// Appends `--cookies <path>` to `args` if a cookies.txt is present.
+pub fn push_cookie_args(args: &mut Vec<String>) {
     if let Some(path) = cookies_file() {
         println!("Using cookies from: {}", path.display());
-        return vec!["--cookies".to_string(), path.to_str().unwrap().to_string()];
+        args.push("--cookies".to_string());
+        args.push(path.to_string_lossy().into_owned());
     }
-
-    vec![]
 }
 
-pub async fn download(url: &str) -> Result<()> {
-    println!("Fetching video info via yt-dlp...");
+/// Builds the yt-dlp format selector for the given quality and ffmpeg availability.
+///
+/// With ffmpeg: fetches separate video + audio streams and merges them (enables 1080p+).
+/// Without ffmpeg: falls back to a pre-muxed single stream (capped at 720p by YouTube).
+pub fn format_selector(quality: u32, has_ffmpeg: bool) -> String {
+    if has_ffmpeg {
+        format!(
+            "bestvideo[height<={q}][ext=mp4]+bestaudio[ext=m4a]\
+             /bestvideo[height<={q}]+bestaudio/best[height<={q}]",
+            q = quality
+        )
+    } else {
+        format!("best[height<={q}][ext=mp4]/best[height<={q}]/best", q = quality)
+    }
+}
 
-    let cookie_args = cookies_arg();
-    let mut args: Vec<&str> = vec![
-        "--extractor-args", "youtube:player_client=ios,android,tv,web",
-        "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-        "--merge-output-format", "mp4",
-        "--no-playlist",
-        "--no-part",
-        "-o", "%(title)s.%(ext)s",
+/// Builds the common yt-dlp argument list shared by download commands.
+fn base_args(output: &str, quality: u32, has_ffmpeg: bool) -> Vec<String> {
+    let mut args = vec![
+        "-f".to_string(), format_selector(quality, has_ffmpeg),
+        "--no-playlist".to_string(),
+        "--no-part".to_string(),
+        "-o".to_string(), output.to_string(),
     ];
-    let cookie_refs: Vec<&str> = cookie_args.iter().map(String::as_str).collect();
-    args.extend_from_slice(&cookie_refs);
-    args.push(url);
+    if has_ffmpeg {
+        args.push("--merge-output-format".to_string());
+        args.push("mp4".to_string());
+    }
+    args
+}
+
+pub async fn download(url: &str, quality: u32, has_ffmpeg: bool) -> Result<()> {
+    if has_ffmpeg {
+        println!("Downloading (up to {}p, ffmpeg available)...", quality);
+    } else {
+        println!("Downloading (up to {}p, no ffmpeg -- install it for 1080p+)...", quality);
+    }
+
+    let mut args = base_args("%(title)s.%(ext)s", quality, has_ffmpeg);
+    push_cookie_args(&mut args);
+    args.push(url.to_string());
 
     let status = Command::new("yt-dlp")
         .args(&args)
@@ -54,23 +79,13 @@ pub async fn download(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Downloads the video in the background to `path`, streaming progress to stderr.
-/// Called by player.rs; aborted via the task handle when the player closes.
-pub async fn start_download_bg(url: &str, path: PathBuf) -> Result<()> {
-    let path_str = path.to_str().context("Invalid temp path")?;
-    let cookie_args = cookies_arg();
+/// Downloads the video in the background to `path`.
+pub async fn start_download_bg(url: &str, path: PathBuf, quality: u32, has_ffmpeg: bool) -> Result<()> {
+    let path_str = path.to_str().context("Invalid temp path")?.to_string();
 
-    let mut args: Vec<&str> = vec![
-        "--extractor-args", "youtube:player_client=ios,android,tv,web",
-        "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-        "--merge-output-format", "mp4",
-        "--no-playlist",
-        "--no-part",
-        "-o", path_str,
-    ];
-    let cookie_refs: Vec<&str> = cookie_args.iter().map(String::as_str).collect();
-    args.extend_from_slice(&cookie_refs);
-    args.push(url);
+    let mut args = base_args(&path_str, quality, has_ffmpeg);
+    push_cookie_args(&mut args);
+    args.push(url.to_string());
 
     let status = Command::new("yt-dlp")
         .args(&args)

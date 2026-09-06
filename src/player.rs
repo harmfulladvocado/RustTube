@@ -1,101 +1,150 @@
 use tokio::process::Command;
-use anyhow::Result;
-use std::env;
-use std::path::PathBuf;
+use anyhow::{Result, Context};
+use std::process::Stdio;
 
-pub async fn play(url: &str) -> Result<()> {
-    println!("Resolving native stream and buffering...");
+use crate::config::Config;
+use crate::api::{video_info, VideoInfo};
+use crate::extractor::push_cookie_args;
+use crate::fmt_count;
 
-    // Store in OS temp directory (/tmp/RustTube on Linux, AppData\Local\Temp\RustTube on Windows)
-    let temp_dir = env::temp_dir().join("RustTube");
-    let _ = std::fs::create_dir_all(&temp_dir);
+pub async fn play(url: &str, conf: &Config, has_ffmpeg: bool, show_info: bool) -> Result<()> {
+    let quality = conf.quality();
 
-    // Create a unique file path using PID to prevent file locking collisions
-    let pid = std::process::id();
-    let temp_path = temp_dir.join(format!("stream_{}.mp4", pid));
+    println!("Resolving stream URL...");
 
-    let _ = std::fs::remove_file(&temp_path);
+    let format = if has_ffmpeg {
+        format!(
+            "bestvideo[height<={q}][ext=mp4]+bestaudio[ext=m4a]\
+             /bestvideo[height<={q}]+bestaudio/best[height<={q}]",
+            q = quality
+        )
+    } else {
+        format!("best[height<={q}][ext=mp4]/best[height<={q}]/best", q = quality)
+    };
 
-    let download_url = url.to_string();
-    let download_path = temp_path.clone();
+    let mut get_url_args = vec![
+        "-f".to_string(), format,
+        "--get-url".to_string(),
+        "--no-playlist".to_string(),
+    ];
+    push_cookie_args(&mut get_url_args);
+    get_url_args.push(url.to_string());
 
-    // Spawn background download task
-    let mut download_child = Command::new("yt-dlp")
-        .args([
-            "--extractor-args", "youtube:player_client=ios,android,tv,web",
-            "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-            "--merge-output-format", "mp4",
-            "--no-playlist",
-            "--no-part",
-            "-o", download_path.to_str().unwrap(),
-            &download_url,
-        ])
-        .stderr(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::null())
-        .spawn()?;
+    // Fetch info and stream URL concurrently.
+    let info_task = if show_info {
+        let url_owned = url.to_owned();
+        Some(tokio::spawn(async move { video_info(&url_owned).await }))
+    } else {
+        None
+    };
 
-    // Poll for up to 40 × 500ms = 20 seconds for buffer to reach at least 500 KB
-    let mut ready = false;
-    for _ in 0..40 {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let output = Command::new("yt-dlp")
+        .args(&get_url_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+        .context("Failed to run yt-dlp. Is it installed and on your PATH?")?;
 
-        let size = std::fs::metadata(&temp_path).map(|m| m.len()).unwrap_or(0);
-        if size > 500_000 {
-            ready = true;
-            break;
-        }
-    }
-
-    if !ready {
-        let _ = download_child.kill().await;
-        let _ = std::fs::remove_file(&temp_path);
+    if !output.status.success() {
         anyhow::bail!(
-            "Stream buffer timed out. Check that yt-dlp is installed (`yt-dlp --version`) \
-             and that the video ID is correct."
+            "yt-dlp could not resolve a stream URL. \
+             Check the video ID and that yt-dlp is up to date (`yt-dlp -U`)."
         );
     }
 
-    println!("Launching player...");
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let stream_urls: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
 
-    #[cfg(windows)]
-    let paths = [
-        "vlc",
-        "C:\\Program Files\\VideoLAN\\VLC\\vlc.exe",
-        "C:\\Program Files (x86)\\VideoLAN\\VLC\\vlc.exe",
-        "mpv",
-    ];
+    if stream_urls.is_empty() {
+        anyhow::bail!("yt-dlp returned no stream URLs for this video.");
+    }
 
-    #[cfg(not(windows))]
-    let paths = ["vlc", "mpv", "mplayer"];
-
-    let mut spawned = false;
-    for path in paths {
-        let mut cmd = Command::new(path);
-        cmd.arg(&temp_path);
-
-        if let Ok(mut child) = cmd.spawn() {
-            println!("Successfully started streaming with {}!", path);
-            spawned = true;
-            let _ = child.wait().await;
-            break;
+    if let Some(task) = info_task {
+        if let Ok(Some(info)) = task.await {
+            print_video_info(&info, conf.desc_lines);
         }
     }
 
-    // Kill background yt-dlp process when media player exits
-    let _ = download_child.kill().await;
+    println!("Launching player...");
+    launch_player(&stream_urls, has_ffmpeg).await
+}
 
-    // Small delay to let the OS release file descriptors
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+fn print_video_info(info: &VideoInfo, desc_lines: usize) {
+    println!();
+    println!("  Title:    {}", info.title);
+    println!("  Channel:  {}", info.uploader);
+    println!("  Date:     {}", info.date_display());
+    println!("  Duration: {}", info.duration_string);
+    if let Some(v) = info.view_count { println!("  Views:    {}", fmt_count(v)); }
+    if let Some(l) = info.like_count { println!("  Likes:    {}", fmt_count(l)); }
 
-    if let Err(e) = std::fs::remove_file(&temp_path) {
-        eprintln!("Failed to remove temporary file {}: {}", temp_path.display(), e);
-    } else {
-        println!("Temporary stream file cleaned up successfully.");
+    if desc_lines > 0 {
+        let lines: Vec<&str> = info.description
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .take(desc_lines)
+            .collect();
+        if !lines.is_empty() {
+            println!("  Desc:");
+            for line in lines {
+                let preview: String = line.chars().take(120).collect();
+                let ellipsis = if line.chars().count() > 120 { "..." } else { "" };
+                println!("    {}{}", preview, ellipsis);
+            }
+        }
+    }
+    println!();
+}
+
+async fn launch_player(urls: &[&str], has_ffmpeg: bool) -> Result<()> {
+    if let Some(mut child) = try_mpv(urls).await {
+        println!("Streaming with mpv.");
+        let _ = child.wait().await;
+        return Ok(());
     }
 
-    if !spawned {
-        anyhow::bail!("Error: Could not find VLC, MPV, or MPlayer installed.");
+    if let Some(mut child) = try_vlc(urls, has_ffmpeg).await {
+        println!("Streaming with VLC.");
+        let _ = child.wait().await;
+        return Ok(());
     }
 
-    Ok(())
+    anyhow::bail!(
+        "Could not find MPV or VLC. Install one and ensure it is on your PATH.\n\
+         MPV is recommended for best quality (handles separate video+audio streams natively)."
+    );
+}
+
+async fn try_mpv(urls: &[&str]) -> Option<tokio::process::Child> {
+    let mut cmd = Command::new("mpv");
+    for url in urls { cmd.arg(url); }
+    cmd.arg("--referrer=https://www.youtube.com/");
+    cmd.stdout(Stdio::null()).stderr(Stdio::inherit());
+    cmd.spawn().ok()
+}
+
+async fn try_vlc(urls: &[&str], _has_ffmpeg: bool) -> Option<tokio::process::Child> {
+    #[cfg(windows)]
+    let vlc_paths = &[
+        "vlc",
+        "C:\\Program Files\\VideoLAN\\VLC\\vlc.exe",
+        "C:\\Program Files (x86)\\VideoLAN\\VLC\\vlc.exe",
+    ][..];
+    #[cfg(not(windows))]
+    let vlc_paths = &["vlc"][..];
+
+    for vlc in vlc_paths {
+        let mut cmd = Command::new(vlc);
+        cmd.arg(urls[0]);
+        if urls.len() > 1 {
+            cmd.arg(format!("--input-slave={}", urls[1]));
+        }
+        cmd.arg("--no-video-title-show");
+        cmd.stdout(Stdio::null()).stderr(Stdio::inherit());
+        if let Ok(child) = cmd.spawn() {
+            return Some(child);
+        }
+    }
+    None
 }
