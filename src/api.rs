@@ -1,6 +1,16 @@
 use anyhow::Result;
-use crate::SearchType as CliSearchType;
-use rusty_ytdl::search::{YouTube, SearchOptions, SearchType as YtSearchType, SearchResult as YtSearchResult};
+use rusty_ytdl::search::{
+    SearchOptions, SearchResult as YtSearchResult, SearchType as YtSearchType, YouTube,
+};
+
+#[derive(Clone, Copy, Default, Debug)]
+pub enum SearchType {
+    #[default]
+    Videos,
+    Playlists,
+    Accounts,
+    Music,
+}
 
 pub struct SearchResult {
     pub title: String,
@@ -8,27 +18,32 @@ pub struct SearchResult {
     pub video_id: Option<String>,
     pub playlist_id: Option<String>,
     pub author_id: Option<String>,
+    pub author_icon: Option<String>,
     pub subscribers: Option<u64>,
     pub duration: Option<String>,
     pub views: Option<u64>,
 }
 
-pub async fn search(query: &str, search_type: &CliSearchType) -> Result<Vec<SearchResult>> {
+pub async fn search(query: &str, search_type: &SearchType) -> Result<Vec<SearchResult>> {
     let yt = YouTube::new()?;
     let yt_search_type = match search_type {
-        CliSearchType::Videos    => YtSearchType::Video,
-        CliSearchType::Playlists => YtSearchType::Playlist,
-        CliSearchType::Accounts  => YtSearchType::Channel,
-        CliSearchType::Music     => YtSearchType::Video,
+        SearchType::Videos => YtSearchType::Video,
+        SearchType::Playlists => YtSearchType::Playlist,
+        SearchType::Accounts => YtSearchType::Channel,
+        SearchType::Music => YtSearchType::Video,
     };
 
-    let q: std::borrow::Cow<str> = if matches!(search_type, CliSearchType::Music) {
+    let q: std::borrow::Cow<str> = if matches!(search_type, SearchType::Music) {
         format!("{} music", query).into()
     } else {
         query.into()
     };
 
-    let options = SearchOptions { limit: 15, search_type: yt_search_type, safe_search: false };
+    let options = SearchOptions {
+        limit: 15,
+        search_type: yt_search_type,
+        safe_search: false,
+    };
     let results = yt.search(q.as_ref(), Some(&options)).await?;
 
     let mut mapped: Vec<SearchResult> = Vec::with_capacity(results.len());
@@ -42,8 +57,11 @@ pub async fn search(query: &str, search_type: &CliSearchType) -> Result<Vec<Sear
                     let h = secs / 3600;
                     let m = (secs % 3600) / 60;
                     let s = secs % 60;
-                    if h > 0 { format!("{}:{:02}:{:02}", h, m, s) }
-                    else      { format!("{}:{:02}", m, s) }
+                    if h > 0 {
+                        format!("{}:{:02}:{:02}", h, m, s)
+                    } else {
+                        format!("{}:{:02}", m, s)
+                    }
                 });
                 let views = (v.views > 0).then_some(v.views);
                 mapped.push(SearchResult {
@@ -52,6 +70,7 @@ pub async fn search(query: &str, search_type: &CliSearchType) -> Result<Vec<Sear
                     video_id: Some(v.id),
                     playlist_id: None,
                     author_id: None,
+                    author_icon: None,
                     subscribers: (v.channel.subscribers > 0).then_some(v.channel.subscribers),
                     duration,
                     views,
@@ -64,6 +83,7 @@ pub async fn search(query: &str, search_type: &CliSearchType) -> Result<Vec<Sear
                     video_id: None,
                     playlist_id: Some(p.id),
                     author_id: None,
+                    author_icon: None,
                     subscribers: None,
                     duration: None,
                     views: None,
@@ -73,6 +93,11 @@ pub async fn search(query: &str, search_type: &CliSearchType) -> Result<Vec<Sear
                 let idx = mapped.len();
                 // rusty-ytdl rarely returns subscriber counts; enrich below.
                 let subs_from_search = (c.subscribers > 0).then_some(c.subscribers);
+                let icon = c
+                    .icon
+                    .iter()
+                    .max_by_key(|icon| icon.width)
+                    .map(|icon| normalize_url(&icon.url));
                 channel_ids.push((idx, c.id.clone()));
                 mapped.push(SearchResult {
                     title: c.name.clone(),
@@ -80,6 +105,7 @@ pub async fn search(query: &str, search_type: &CliSearchType) -> Result<Vec<Sear
                     video_id: None,
                     playlist_id: None,
                     author_id: Some(c.id),
+                    author_icon: icon,
                     subscribers: subs_from_search,
                     duration: None,
                     views: None,
@@ -92,13 +118,13 @@ pub async fn search(query: &str, search_type: &CliSearchType) -> Result<Vec<Sear
     // rusty-ytdl almost never populates this field, so we scrape the channel page.
     if !channel_ids.is_empty() {
         let client = build_client(8);
-        let enriched: Vec<(usize, Option<u64>)> = futures::future::join_all(
-            channel_ids.iter().map(|(idx, id)| {
+        let enriched: Vec<(usize, Option<u64>)> =
+            futures::future::join_all(channel_ids.iter().map(|(idx, id)| {
                 let client = client.clone();
                 let id = id.clone();
                 async move { (*idx, fetch_subscriber_count(&client, &id).await) }
-            })
-        ).await;
+            }))
+            .await;
         for (idx, subs) in enriched {
             if let Some(s) = subs {
                 mapped[idx].subscribers = Some(s);
@@ -160,76 +186,24 @@ fn parse_count_str(s: &str) -> Option<u64> {
 
 // ─── Shared HTTP client builder ──────────────────────────────────────────────
 
+/// YouTube returns some image URLs protocol-relative (`//yt3...`), which the
+/// HTTP client cannot parse, so make them absolute.
+fn normalize_url(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if url.starts_with('/') {
+        format!("https://www.youtube.com{url}")
+    } else {
+        url.to_owned()
+    }
+}
+
 fn build_client(timeout_secs: u64) -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
         .timeout(std::time::Duration::from_secs(timeout_secs))
         .build()
         .expect("failed to build HTTP client")
-}
-
-// ─── Video info (fetched via yt-dlp --dump-json) ─────────────────────────────
-
-pub struct VideoInfo {
-    pub title: String,
-    pub uploader: String,
-    pub description: String,
-    pub duration_string: String,
-    pub view_count: Option<u64>,
-    pub like_count: Option<u64>,
-    pub upload_date: String,
-}
-
-impl VideoInfo {
-    pub fn date_display(&self) -> String {
-        if self.upload_date.len() == 8 {
-            format!("{}-{}-{}", &self.upload_date[..4], &self.upload_date[4..6], &self.upload_date[6..8])
-        } else {
-            self.upload_date.clone()
-        }
-    }
-}
-
-pub async fn video_info(url: &str) -> Option<VideoInfo> {
-    let output = tokio::process::Command::new("yt-dlp")
-        .args(["--dump-json", "--no-playlist", url])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .await
-        .ok()?;
-
-    if !output.status.success() { return None; }
-
-    let text = String::from_utf8(output.stdout).ok()?;
-    parse_video_info_json(&text)
-}
-
-fn parse_video_info_json(json: &str) -> Option<VideoInfo> {
-    let v: serde_json::Value = serde_json::from_str(json).ok()?;
-
-    let title = v["title"].as_str().unwrap_or("Unknown").to_owned();
-    let uploader = v["uploader"].as_str()
-        .or_else(|| v["channel"].as_str())
-        .unwrap_or("Unknown")
-        .to_owned();
-    let description = v["description"].as_str().unwrap_or("").to_owned();
-    let duration_string = v["duration_string"].as_str()
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            v["duration"].as_f64().map(|d| {
-                let d = d as u64;
-                let h = d / 3600;
-                let m = (d % 3600) / 60;
-                let s = d % 60;
-                if h > 0 { format!("{}:{:02}:{:02}", h, m, s) } else { format!("{}:{:02}", m, s) }
-            }).unwrap_or_default()
-        });
-    let view_count  = v["view_count"].as_u64();
-    let like_count  = v["like_count"].as_u64();
-    let upload_date = v["upload_date"].as_str().unwrap_or("").to_owned();
-
-    Some(VideoInfo { title, uploader, description, duration_string, view_count, like_count, upload_date })
 }
 
 // ─── Channel feed & name resolution ──────────────────────────────────────────
@@ -250,7 +224,7 @@ impl ChannelVideo {
 #[inline]
 fn extract_tag<'a>(text: &'a str, open_tag: &str, close_tag: &str) -> Option<&'a str> {
     let start = text.find(open_tag)? + open_tag.len();
-    let end   = text[start..].find(close_tag)?;
+    let end = text[start..].find(close_tag)?;
     Some(text[start..start + end].trim())
 }
 
@@ -262,9 +236,42 @@ fn parse_author(text: &str) -> Option<&str> {
 
 pub async fn channel_name(channel_id: &str) -> Option<String> {
     let client = build_client(8);
-    let url = format!("https://www.youtube.com/feeds/videos.xml?channel_id={}", channel_id);
+    let url = format!(
+        "https://www.youtube.com/feeds/videos.xml?channel_id={}",
+        channel_id
+    );
     let text = client.get(&url).send().await.ok()?.text().await.ok()?;
     parse_author(&text).map(str::to_owned)
+}
+
+/// Scrapes a channel's profile picture URL from its channel page.
+///
+/// The `SOCS=CAI` cookie skips YouTube's consent interstitial that otherwise
+/// serves a page with no channel data to first-time visitors.
+pub async fn channel_avatar(channel_id: &str) -> Option<String> {
+    let client = build_client(10);
+    let url = format!("https://www.youtube.com/channel/{channel_id}");
+    let text = client
+        .get(&url)
+        .header("Cookie", "SOCS=CAI")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    parse_channel_avatar(&text).map(|url| normalize_url(&url))
+}
+
+fn parse_channel_avatar(html: &str) -> Option<String> {
+    let start = html.find("\"channelMetadataRenderer\":{")?;
+    let section = &html[start..];
+    let marker = "\"avatar\":{\"thumbnails\":[{\"url\":\"";
+    let pos = section.find(marker)?;
+    let rest = &section[pos + marker.len()..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
 }
 
 /// Resolves a channel name or ID to a UC... channel ID.
@@ -273,7 +280,11 @@ pub async fn resolve_channel_id(name_or_id: &str) -> Option<String> {
         return Some(name_or_id.to_owned());
     }
     let yt = YouTube::new().ok()?;
-    let options = SearchOptions { limit: 1, search_type: YtSearchType::Channel, safe_search: false };
+    let options = SearchOptions {
+        limit: 1,
+        search_type: YtSearchType::Channel,
+        safe_search: false,
+    };
     let results = yt.search(name_or_id, Some(&options)).await.ok()?;
     for res in results {
         if let YtSearchResult::Channel(c) = res {
@@ -286,13 +297,12 @@ pub async fn resolve_channel_id(name_or_id: &str) -> Option<String> {
 pub async fn feed(channel_ids: &[String]) -> Result<Vec<ChannelVideo>> {
     let client = build_client(10);
 
-    let texts: Vec<_> = futures::future::join_all(
-        channel_ids.iter().map(|id| {
-            let client = client.clone();
-            let url = format!("https://www.youtube.com/feeds/videos.xml?channel_id={}", id);
-            async move { client.get(&url).send().await?.text().await }
-        })
-    ).await;
+    let texts: Vec<_> = futures::future::join_all(channel_ids.iter().map(|id| {
+        let client = client.clone();
+        let url = format!("https://www.youtube.com/feeds/videos.xml?channel_id={}", id);
+        async move { client.get(&url).send().await?.text().await }
+    }))
+    .await;
 
     let mut all_videos: Vec<ChannelVideo> = Vec::with_capacity(channel_ids.len() * 15);
 
@@ -307,13 +317,25 @@ pub async fn feed(channel_ids: &[String]) -> Result<Vec<ChannelVideo>> {
 
             let video_id = match extract_tag(entry, "<yt:videoId>", "</yt:videoId>") {
                 Some(id) if !id.is_empty() => id.to_owned(),
-                _ => { remaining = &remaining[entry_end..]; continue; }
+                _ => {
+                    remaining = &remaining[entry_end..];
+                    continue;
+                }
             };
 
-            let title     = extract_tag(entry, "<title>",     "</title>").unwrap_or("Unknown").to_owned();
-            let published = extract_tag(entry, "<published>", "</published>").unwrap_or("").to_owned();
+            let title = extract_tag(entry, "<title>", "</title>")
+                .unwrap_or("Unknown")
+                .to_owned();
+            let published = extract_tag(entry, "<published>", "</published>")
+                .unwrap_or("")
+                .to_owned();
 
-            all_videos.push(ChannelVideo { title, author: author.to_owned(), video_id, published });
+            all_videos.push(ChannelVideo {
+                title,
+                author: author.to_owned(),
+                video_id,
+                published,
+            });
             remaining = &remaining[entry_end..];
         }
     }

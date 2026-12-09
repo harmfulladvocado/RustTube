@@ -1,11 +1,6 @@
-/target/
-
-debug/
-Release/
-
-# JetBrains IDEs
 .idea/
 
-# Building releases
+/target/
+debug/
+Release/
 /dist/
-build.ps1
