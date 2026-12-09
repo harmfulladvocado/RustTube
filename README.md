@@ -198,8 +198,6 @@ The built-in player needs VLC installed (it loads `libvlc`). ffmpeg enables 1080
 ## Project structure
 
 ```text
-.
-├── .github/workflows/release.yml  Build and release workflow (Windows, Linux)
 ├── Cargo.toml                     Package metadata and dependencies
 ├── Cargo.lock                     Locked dependency versions
 ├── Cross.toml                     Cross build image settings for Linux
@@ -207,7 +205,6 @@ The built-in player needs VLC installed (it loads `libvlc`). ffmpeg enables 1080
 ├── README.md                      Project documentation
 ├── TODO.md                        Outstanding work
 ├── installer/RustTube.iss         Inno Setup script for the Windows installer
-├── examples/vlc_probe.rs          Standalone libvlc playback probe
 ├── vendor/                        Vendored proc-macro-error2 patch
 └── src/
     ├── main.rs                    App entry point and CLI flags
