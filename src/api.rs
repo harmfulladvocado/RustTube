@@ -1,3 +1,6 @@
+use std::sync::OnceLock;
+use std::time::Duration;
+
 use anyhow::Result;
 use rusty_ytdl::search::{
     SearchOptions, SearchResult as YtSearchResult, SearchType as YtSearchType, YouTube,
@@ -47,7 +50,7 @@ pub async fn search(query: &str, search_type: &SearchType) -> Result<Vec<SearchR
     let results = yt.search(q.as_ref(), Some(&options)).await?;
 
     let mut mapped: Vec<SearchResult> = Vec::with_capacity(results.len());
-    let mut channel_ids: Vec<(usize, String)> = Vec::new(); // (index, channel_id) for sub enrichment
+    let mut channel_ids: Vec<(usize, String)> = Vec::new();
 
     for res in results {
         match res {
@@ -114,15 +117,13 @@ pub async fn search(query: &str, search_type: &SearchType) -> Result<Vec<SearchR
         }
     }
 
-    // Enrich channel subscriber counts in parallel when the search returned channels.
-    // rusty-ytdl almost never populates this field, so we scrape the channel page.
+    // rusty-ytdl almost never fills this in, so scrape channel pages in parallel.
     if !channel_ids.is_empty() {
-        let client = build_client(8);
+        let client = http_client();
         let enriched: Vec<(usize, Option<u64>)> =
             futures::future::join_all(channel_ids.iter().map(|(idx, id)| {
-                let client = client.clone();
                 let id = id.clone();
-                async move { (*idx, fetch_subscriber_count(&client, &id).await) }
+                async move { (*idx, fetch_subscriber_count(client, &id).await) }
             }))
             .await;
         for (idx, subs) in enriched {
@@ -135,21 +136,15 @@ pub async fn search(query: &str, search_type: &SearchType) -> Result<Vec<SearchR
     Ok(mapped)
 }
 
-// ─── Subscriber count scraping ───────────────────────────────────────────────
-
-/// Fetches subscriber count for a channel by scraping the channel's about page.
-/// YouTube embeds it as a JSON blob: "subscriberCountText":{"simpleText":"1.23M subscribers"}
-/// Falls back to the RSS feed (which has no subs) then returns None.
+/// Scrapes a channel's about page for its subscriber count.
 async fn fetch_subscriber_count(client: &reqwest::Client, channel_id: &str) -> Option<u64> {
     let url = format!("https://www.youtube.com/channel/{}/about", channel_id);
     let text = client.get(&url).send().await.ok()?.text().await.ok()?;
     parse_subscriber_count(&text)
 }
 
-/// Parses subscriber count from the YouTube channel page HTML.
-/// Handles formats like "1.23M subscribers", "456K subscribers", "789 subscribers".
 fn parse_subscriber_count(html: &str) -> Option<u64> {
-    // Pattern 1: "subscriberCountText":{"simpleText":"1.23M subscribers"}
+    // "subscriberCountText":{"simpleText":"1.23M subscribers"}
     let marker = "\"subscriberCountText\":{\"simpleText\":\"";
     if let Some(pos) = html.find(marker) {
         let rest = &html[pos + marker.len()..];
@@ -157,7 +152,7 @@ fn parse_subscriber_count(html: &str) -> Option<u64> {
             return parse_count_str(&rest[..end]);
         }
     }
-    // Pattern 2: "subscriberCountText":{"runs":[{"text":"1.23M"}
+    // "subscriberCountText":{"runs":[{"text":"1.23M"}
     let marker2 = "\"subscriberCountText\":{\"runs\":[{\"text\":\"";
     if let Some(pos) = html.find(marker2) {
         let rest = &html[pos + marker2.len()..];
@@ -168,9 +163,8 @@ fn parse_subscriber_count(html: &str) -> Option<u64> {
     None
 }
 
-/// Converts "1.23M subscribers" / "456K" / "789" to a u64.
 fn parse_count_str(s: &str) -> Option<u64> {
-    // Strip trailing text like " subscribers"
+    // ignore the trailing word, like " subscribers"
     let s = s.split_whitespace().next().unwrap_or(s);
     if let Some(n) = s.strip_suffix('B').or_else(|| s.strip_suffix('b')) {
         return n.parse::<f64>().ok().map(|f| (f * 1_000_000_000.0) as u64);
@@ -184,10 +178,8 @@ fn parse_count_str(s: &str) -> Option<u64> {
     s.replace(',', "").parse::<u64>().ok()
 }
 
-// ─── Shared HTTP client builder ──────────────────────────────────────────────
-
-/// YouTube returns some image URLs protocol-relative (`//yt3...`), which the
-/// HTTP client cannot parse, so make them absolute.
+// YouTube returns some image URLs protocol-relative (`//yt3...`), which reqwest
+// cannot parse, so make them absolute.
 fn normalize_url(url: &str) -> String {
     if let Some(rest) = url.strip_prefix("//") {
         format!("https://{rest}")
@@ -198,15 +190,26 @@ fn normalize_url(url: &str) -> String {
     }
 }
 
-fn build_client(timeout_secs: u64) -> reqwest::Client {
-    reqwest::Client::builder()
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
-        .timeout(std::time::Duration::from_secs(timeout_secs))
-        .build()
-        .expect("failed to build HTTP client")
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+     (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+/// Shared client so requests reuse connections and TLS sessions.
+pub(crate) fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
 }
 
-// ─── Channel feed & name resolution ──────────────────────────────────────────
+/// Channel name and avatar resolved from a single page load.
+pub struct ChannelInfo {
+    pub name: Option<String>,
+    pub avatar: Option<String>,
+}
 
 pub struct ChannelVideo {
     pub title: String,
@@ -235,23 +238,42 @@ fn parse_author(text: &str) -> Option<&str> {
 }
 
 pub async fn channel_name(channel_id: &str) -> Option<String> {
-    let client = build_client(8);
     let url = format!(
         "https://www.youtube.com/feeds/videos.xml?channel_id={}",
         channel_id
     );
-    let text = client.get(&url).send().await.ok()?.text().await.ok()?;
+    let text = http_client()
+        .get(&url)
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
     parse_author(&text).map(str::to_owned)
 }
 
-/// Scrapes a channel's profile picture URL from its channel page.
-///
-/// The `SOCS=CAI` cookie skips YouTube's consent interstitial that otherwise
-/// serves a page with no channel data to first-time visitors.
-pub async fn channel_avatar(channel_id: &str) -> Option<String> {
-    let client = build_client(10);
+/// Reads a channel's name and avatar from a single page load.
+pub async fn channel_info(channel_id: &str) -> ChannelInfo {
+    let mut info = ChannelInfo {
+        name: None,
+        avatar: None,
+    };
+    if let Some(html) = channel_page(channel_id).await {
+        info.name = parse_channel_name(&html);
+        info.avatar = parse_channel_avatar(&html).map(|url| normalize_url(&url));
+    }
+    // fall back to the RSS feed if the page had no usable name
+    if info.name.is_none() {
+        info.name = channel_name(channel_id).await;
+    }
+    info
+}
+
+// the SOCS=CAI cookie skips YouTube's consent page for first-time visitors
+async fn channel_page(channel_id: &str) -> Option<String> {
     let url = format!("https://www.youtube.com/channel/{channel_id}");
-    let text = client
+    http_client()
         .get(&url)
         .header("Cookie", "SOCS=CAI")
         .header("Accept-Language", "en-US,en;q=0.9")
@@ -260,8 +282,15 @@ pub async fn channel_avatar(channel_id: &str) -> Option<String> {
         .ok()?
         .text()
         .await
-        .ok()?;
-    parse_channel_avatar(&text).map(|url| normalize_url(&url))
+        .ok()
+}
+
+fn parse_channel_name(html: &str) -> Option<String> {
+    let marker = "\"channelMetadataRenderer\":{\"title\":\"";
+    let start = html.find(marker)? + marker.len();
+    let rest = &html[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
 }
 
 fn parse_channel_avatar(html: &str) -> Option<String> {
@@ -295,10 +324,9 @@ pub async fn resolve_channel_id(name_or_id: &str) -> Option<String> {
 }
 
 pub async fn feed(channel_ids: &[String]) -> Result<Vec<ChannelVideo>> {
-    let client = build_client(10);
+    let client = http_client();
 
     let texts: Vec<_> = futures::future::join_all(channel_ids.iter().map(|id| {
-        let client = client.clone();
         let url = format!("https://www.youtube.com/feeds/videos.xml?channel_id={}", id);
         async move { client.get(&url).send().await?.text().await }
     }))

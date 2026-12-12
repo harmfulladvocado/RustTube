@@ -333,6 +333,7 @@ struct SharedVideo {
     back: Option<AlignedBuffer>,
     spare: Option<AlignedBuffer>,
     latest: Option<VideoFrame>,
+    displayed: u64,
 }
 
 pub struct VideoFrame {
@@ -403,9 +404,9 @@ impl VlcPlayer {
             };
             let options = [
                 CString::new("--quiet")?,
-                CString::new("--no-plugins-cache")?,
                 CString::new(hardware)?,
                 CString::new("--no-video-title-show")?,
+                CString::new("--aout=mmdevice")?,
             ];
             let mut args: Vec<*const c_char> =
                 options.iter().map(|option| option.as_ptr()).collect();
@@ -469,6 +470,15 @@ impl VlcPlayer {
         shared.latest.take()
     }
 
+    // Number of frames the video output has shown, used to detect when a seek
+    // has produced a frame at the new position.
+    pub fn frame_count(&self) -> u64 {
+        self.shared
+            .lock()
+            .map(|shared| shared.displayed)
+            .unwrap_or(0)
+    }
+
     pub fn is_playing(&self) -> bool {
         let playing = unsafe { (self.api.is_playing)(self.player) != 0 };
         if playing {
@@ -516,14 +526,16 @@ impl VlcPlayer {
             return;
         }
         let elapsed = now.saturating_duration_since(clock.last_at);
+        // wait for a long enough window so delta is meaningful
+        if elapsed < Duration::from_millis(40) {
+            return;
+        }
         let delta = raw - clock.last_raw;
         clock.last_raw = raw;
         clock.last_at = now;
-        if delta <= 0 || elapsed < Duration::from_millis(40) {
-            if delta < 0 {
-                clock.accum_raw = 0;
-                clock.accum = Duration::ZERO;
-            }
+        if delta <= 0 {
+            clock.accum_raw = 0;
+            clock.accum = Duration::ZERO;
             return;
         }
         let expected = elapsed.as_secs_f64() / self.scale();
@@ -546,13 +558,6 @@ impl VlcPlayer {
         }
         self.time_scale.store(scale.to_bits(), Ordering::Relaxed);
         clock.calibrated = true;
-    }
-
-    pub fn is_calibrated(&self) -> bool {
-        self.clock
-            .lock()
-            .map(|clock| clock.calibrated)
-            .unwrap_or(false)
     }
 
     pub fn time(&self) -> f64 {
@@ -582,7 +587,8 @@ impl VlcPlayer {
                     set(self.player, raw);
                 }
                 SetTime::V4(set) => {
-                    set(self.player, raw, true);
+                    // precise seek so audio and video land on the same timestamp
+                    set(self.player, raw, false);
                 }
             }
         }
@@ -756,5 +762,6 @@ unsafe extern "C" fn display_video(opaque: *mut c_void, _picture: *mut c_void) {
             data,
         });
         locked.spare = Some(finished);
+        locked.displayed = locked.displayed.wrapping_add(1);
     }
 }

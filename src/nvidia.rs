@@ -1,4 +1,4 @@
-//! THIS JUST FIXES NVIDIA APP DETECTING THE GPUI APP AS A GAME (IT'S STUPID IG)
+//! Fix for NVIDIA detecting GPUI as a game.
 
 use std::ffi::{c_void, OsStr};
 use std::fmt;
@@ -16,7 +16,7 @@ const BINARY_DATA_MAX: usize = 4096;
 const NVDRS_DWORD_TYPE: u32 = 0;
 const NVDRS_CURRENT_PROFILE_LOCATION: u32 = 0;
 
-/// MAKE_NVAPI_VERSION(type, ver) => sizeof(type) | (ver << 16)
+/// Packs struct size and version the way NVAPI expects.
 const fn nvapi_version(struct_size: usize, ver: u32) -> u32 {
     (struct_size as u32) | (ver << 16)
 }
@@ -183,9 +183,9 @@ impl NvApi {
                 Err(_) => continue,
             };
             let query_interface = unsafe {
-                match library.get::<unsafe extern "system" fn(u32) -> *mut c_void>(
-                    b"nvapi_QueryInterface\0",
-                ) {
+                match library
+                    .get::<unsafe extern "system" fn(u32) -> *mut c_void>(b"nvapi_QueryInterface\0")
+                {
                     Ok(symbol) => *symbol,
                     Err(_) => continue,
                 }
@@ -230,9 +230,9 @@ pub fn disable_overlay_for(exe_name: &str) -> Result<(), OverlayError> {
         let create_session: CreateSessionFn = api
             .function(0x0694_D52E)
             .ok_or_else(|| OverlayError::unavailable("NVAPI DRS create session is unavailable."))?;
-        let destroy_session: DestroySessionFn = api
-            .function(0xDAD9_CFF8)
-            .ok_or_else(|| OverlayError::unavailable("NVAPI DRS destroy session is unavailable."))?;
+        let destroy_session: DestroySessionFn = api.function(0xDAD9_CFF8).ok_or_else(|| {
+            OverlayError::unavailable("NVAPI DRS destroy session is unavailable.")
+        })?;
         let load_settings: LoadSettingsFn = api
             .function(0x375D_BD6B)
             .ok_or_else(|| OverlayError::unavailable("NVAPI DRS load settings is unavailable."))?;
@@ -245,9 +245,10 @@ pub fn disable_overlay_for(exe_name: &str) -> Result<(), OverlayError> {
         let create_profile: CreateProfileFn = api
             .function(0xCC17_6068)
             .ok_or_else(|| OverlayError::unavailable("NVAPI DRS create profile is unavailable."))?;
-        let create_application: CreateApplicationFn = api.function(0x4347_A9DE).ok_or_else(|| {
-            OverlayError::unavailable("NVAPI DRS create application is unavailable.")
-        })?;
+        let create_application: CreateApplicationFn =
+            api.function(0x4347_A9DE).ok_or_else(|| {
+                OverlayError::unavailable("NVAPI DRS create application is unavailable.")
+            })?;
         let set_setting: SetSettingFn = api
             .function(0x577D_D202)
             .ok_or_else(|| OverlayError::unavailable("NVAPI DRS set setting is unavailable."))?;
@@ -288,7 +289,7 @@ pub fn disable_overlay_for(exe_name: &str) -> Result<(), OverlayError> {
                 }
             }
 
-            // Adding the executable may fail if it already belongs to the profile; that is fine, we only care that the setting is applied.
+            // adding an existing app is fine, only the setting matters
             let mut application = NvDrsApplication::new(exe_name);
             let _ = create_application(session, profile_handle, &mut application);
 
@@ -321,13 +322,15 @@ pub fn disable_overlay_for(exe_name: &str) -> Result<(), OverlayError> {
 pub fn disable_overlay_for_current_exe() -> Result<(), OverlayError> {
     let exe = std::env::current_exe()
         .ok()
-        .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
         .unwrap_or_else(|| "RustTube.exe".to_string());
     disable_overlay_for(&exe)
 }
 
-/// Runs the opt-out once per install, guarded by a marker file. The first time, if writing driver settings
-/// needs administrator rights, it relaunches itself elevated so the user only sees a single UAC prompt.
+/// Runs the opt-out once per install, relaunching elevated if driver settings need admin rights.
 pub fn ensure_overlay_disabled_once() {
     let Some(marker) = marker_path() else {
         return;
@@ -343,11 +346,10 @@ pub fn ensure_overlay_disabled_once() {
         Err(err) => {
             if err.is_privilege() {
                 let _ = relaunch_elevated_with_overlay_flag();
-                // Remember that we handled this so the app does not nag on every aunch
-                // a user can always re-run `--disable-nvidia-overlay`.
+                // avoid nagging on every launch; re-run the flag to retry
                 let _ = std::fs::write(&marker, b"1");
             }
-            // Non-privilege failures (no NVIDIA GPU, transient driver errors) are retried on the next launch and cost almost nothing.
+            // no GPU or a driver hiccup retries next launch, it costs nothing
         }
     }
 }
@@ -391,7 +393,7 @@ fn relaunch_elevated_with_overlay_flag() -> bool {
             Ok(symbol) => *symbol,
             Err(_) => return false,
         };
-        // SW_HIDE = 0. A return value greater than 32 means success.
+        // SW_HIDE, success when the result is above 32
         let result = execute(
             std::ptr::null_mut(),
             operation.as_ptr(),
@@ -415,7 +417,7 @@ mod tests {
 
     #[test]
     fn nvapi_struct_sizes_match_driver_abi() {
-        // These sizes are what MAKE_NVAPI_VERSION encodes into the version field, so they must match the C definitions in nvapi.h.
+        // sizes must match the C structs in nvapi.h
         assert_eq!(std::mem::size_of::<NvDrsProfile>(), 4116);
         assert_eq!(std::mem::size_of::<NvDrsApplication>(), 12296);
         assert_eq!(std::mem::size_of::<NvDrsSetting>(), 12320);

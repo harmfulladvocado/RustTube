@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -7,6 +7,16 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::config::{Config, PlayerKind};
 use crate::extractor::{format_selector, push_cookie_args};
+
+// keep console tools from flashing a terminal window
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn no_window(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
 
 /// Resolves the stream and launches the external player without waiting for it.
 pub async fn play_background(url: &str, conf: &Config, has_ffmpeg: bool) -> Result<()> {
@@ -24,9 +34,56 @@ pub async fn download_video(
     progress: UnboundedSender<f32>,
 ) -> Result<()> {
     let output_template = output_dir.join("%(title)s [%(id)s].%(ext)s");
+    let selector = format_selector(quality, has_ffmpeg);
+    run_download(url, &selector, &output_template, progress).await
+}
+
+/// Downloads and merges a video into `dir`, returning the merged file path.
+pub async fn prepare_playback(
+    url: &str,
+    quality: u32,
+    has_ffmpeg: bool,
+    dir: &Path,
+    progress: UnboundedSender<f32>,
+) -> Result<PathBuf> {
+    let output_template = dir.join("media.%(ext)s");
+    let selector = format_selector(quality, has_ffmpeg);
+    run_download(url, &selector, &output_template, progress).await?;
+
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        if !name.starts_with("media.") || name.ends_with(".part") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
+            newest = Some((modified, path));
+        }
+    }
+    newest
+        .map(|(_, path)| path)
+        .context("yt-dlp did not produce a playable file.")
+}
+
+async fn run_download(
+    url: &str,
+    selector: &str,
+    output_template: &Path,
+    progress: UnboundedSender<f32>,
+) -> Result<()> {
     let mut args = vec![
         "-f".to_string(),
-        format_selector(quality, has_ffmpeg),
+        selector.to_string(),
         "--no-playlist".to_string(),
         "--newline".to_string(),
         "--progress-template".to_string(),
@@ -37,22 +94,35 @@ pub async fn download_video(
     push_cookie_args(&mut args);
     args.push(url.to_string());
 
-    let mut child = Command::new(crate::tools::yt_dlp())
+    let mut command = Command::new(crate::tools::yt_dlp());
+    command
         .args(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.kill_on_drop(true);
+    let mut child = no_window(&mut command)
         .spawn()
         .context("Failed to run yt-dlp. Is it installed and on your PATH?")?;
 
+    let stdout = child.stdout.take().context("yt-dlp stdout unavailable")?;
     let stderr = child.stderr.take().context("yt-dlp stderr unavailable")?;
-    let mut lines = BufReader::new(stderr).lines();
-    let mut tail: Vec<String> = Vec::with_capacity(6);
-    while let Some(line) = lines.next_line().await? {
-        if let Some(value) = line.strip_prefix("download:") {
-            if let Ok(percent) = value.trim().trim_end_matches('%').trim().parse::<f32>() {
-                // receiver gone if download canceled
-                let _ = progress.send((percent / 100.0).clamp(0.0, 1.0));
+    let progress_out = progress.clone();
+
+    // yt-dlp writes progress to stdout, but parse stderr too for safety
+    let progress_task = tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(percent) = parse_progress(&line) {
+                let _ = progress_out.send(percent);
             }
+        }
+    });
+
+    let mut tail: Vec<String> = Vec::with_capacity(6);
+    let mut lines = BufReader::new(stderr).lines();
+    while let Some(line) = lines.next_line().await? {
+        if let Some(percent) = parse_progress(&line) {
+            let _ = progress.send(percent);
         } else if !line.trim().is_empty() {
             if tail.len() == 6 {
                 tail.remove(0);
@@ -62,6 +132,7 @@ pub async fn download_video(
     }
 
     let status = child.wait().await?;
+    let _ = progress_task.await;
     if !status.success() {
         anyhow::bail!(
             "yt-dlp could not download the video.\n{}",
@@ -73,6 +144,18 @@ pub async fn download_video(
         );
     }
     Ok(())
+}
+
+// parses a "download: 42.3%" line into 0.0..=1.0
+fn parse_progress(line: &str) -> Option<f32> {
+    let value = line.strip_prefix("download:")?;
+    let percent = value
+        .trim()
+        .trim_end_matches('%')
+        .trim()
+        .parse::<f32>()
+        .ok()?;
+    Some((percent / 100.0).clamp(0.0, 1.0))
 }
 
 pub(crate) struct StreamInfo {
@@ -100,10 +183,12 @@ async fn resolve_stream(url: &str, selector: String) -> Result<StreamInfo> {
     push_cookie_args(&mut get_url_args);
     get_url_args.push(url.to_string());
 
-    let output = Command::new(crate::tools::yt_dlp())
+    let mut command = Command::new(crate::tools::yt_dlp());
+    command
         .args(&get_url_args)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = no_window(&mut command)
         .output()
         .await
         .context("Failed to run yt-dlp. Is it installed and on your PATH?")?;
@@ -193,7 +278,7 @@ fn try_mpv(urls: &[String]) -> Option<tokio::process::Child> {
     }
     cmd.arg("--referrer=https://www.youtube.com/");
     cmd.stdout(Stdio::null()).stderr(Stdio::inherit());
-    cmd.spawn().ok()
+    no_window(&mut cmd).spawn().ok()
 }
 
 fn try_vlc(urls: &[String], _has_ffmpeg: bool) -> Option<tokio::process::Child> {
@@ -209,14 +294,13 @@ fn try_vlc(urls: &[String], _has_ffmpeg: bool) -> Option<tokio::process::Child> 
     for vlc in vlc_paths {
         let mut cmd = Command::new(vlc);
         cmd.arg("--quiet");
-        cmd.arg("--no-plugins-cache");
         cmd.arg(&urls[0]);
         if urls.len() > 1 {
             cmd.arg(format!("--input-slave={}", urls[1]));
         }
         cmd.arg("--no-video-title-show");
         cmd.stdout(Stdio::null()).stderr(Stdio::inherit());
-        if let Ok(child) = cmd.spawn() {
+        if let Ok(child) = no_window(&mut cmd).spawn() {
             return Some(child);
         }
     }

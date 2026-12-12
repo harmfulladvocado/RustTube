@@ -1,25 +1,34 @@
-//! Locates external command-line tools (yt-dlp, ffmpeg) even when they are not
-//! on the process PATH. Installers such as pip, winget, scoop and chocolatey
-//! place these tools in well-known folders that are often missing from PATH,
-//! especially for GUI apps launched from Explorer or the installer.
+//! Finds yt-dlp and ffmpeg even when they are missing from the process PATH.
+//! Installers often put them in folders that Explorer-launched apps don't see.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-/// Returns `true` if `path` is an executable that responds to `version_arg`.
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+// keep version probes from flashing a terminal window
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// True if the executable runs and exits successfully.
 fn probe(path: &Path, version_arg: &str) -> bool {
-    Command::new(path)
+    let mut command = Command::new(path);
+    command
         .arg(version_arg)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
         .status()
         .map(|status| status.success())
         .unwrap_or(false)
 }
 
-/// Builds the ordered list of directories to search for bundled/installed tools.
+/// Builds the order of directories to search for tools.
 fn candidate_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push = |dir: PathBuf| {
@@ -28,7 +37,7 @@ fn candidate_dirs() -> Vec<PathBuf> {
         }
     };
 
-    // Portable / bundled distribution: look next to the executable first.
+    // bundled builds: look next to the exe first
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             push(parent.to_path_buf());
@@ -37,14 +46,14 @@ fn candidate_dirs() -> Vec<PathBuf> {
         }
     }
 
-    // The process PATH (this is the common case when it is set correctly).
+    // the normal case, when PATH is set correctly
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
             push(dir);
         }
     }
 
-    // Per-user install locations that are frequently missing from PATH.
+    // per-user installs often missing from PATH
     if let Some(local) = dirs::data_local_dir() {
         push(local.join("Microsoft").join("WinGet").join("Links"));
         push(local.join("Programs"));
@@ -61,22 +70,29 @@ fn candidate_dirs() -> Vec<PathBuf> {
     }
     if let Some(home) = dirs::home_dir() {
         push(home.join("scoop").join("shims"));
-        push(home
-            .join("AppData")
-            .join("Local")
-            .join("Microsoft")
-            .join("WinGet")
-            .join("Links"));
-        push(home.join("AppData").join("Roaming").join("Python").join("Scripts"));
-        push(home
-            .join("AppData")
-            .join("Local")
-            .join("Programs")
-            .join("Python")
-            .join("Scripts"));
+        push(
+            home.join("AppData")
+                .join("Local")
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links"),
+        );
+        push(
+            home.join("AppData")
+                .join("Roaming")
+                .join("Python")
+                .join("Scripts"),
+        );
+        push(
+            home.join("AppData")
+                .join("Local")
+                .join("Programs")
+                .join("Python")
+                .join("Scripts"),
+        );
     }
 
-    // Machine-wide installers.
+    // machine-wide installers
     if let Some(prog) = std::env::var_os("ProgramFiles") {
         let prog = PathBuf::from(prog);
         push(prog.join("yt-dlp"));
@@ -100,8 +116,7 @@ fn candidate_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Locates a tool by name. An explicit path from one of `env_vars` wins, then
-/// the search directories, then the OS command resolver as a last resort.
+/// Finds a tool: env var first, then search dirs, then the OS PATH.
 fn resolve(names: &[&str], env_vars: &[&str], version_arg: &str) -> Option<PathBuf> {
     for var in env_vars {
         if let Some(value) = std::env::var_os(var) {
@@ -132,8 +147,7 @@ fn resolve(names: &[&str], env_vars: &[&str], version_arg: &str) -> Option<PathB
     None
 }
 
-/// Path to `yt-dlp`. Falls back to the bare name so error messages still make
-/// sense when it cannot be found.
+/// Path to `yt-dlp`, or the bare name if it is missing.
 pub fn yt_dlp() -> PathBuf {
     static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
     CACHE

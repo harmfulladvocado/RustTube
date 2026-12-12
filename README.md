@@ -198,29 +198,28 @@ The built-in player needs VLC installed (it loads `libvlc`). ffmpeg enables 1080
 ## Project structure
 
 ```text
-├── Cargo.toml                     Package metadata and dependencies
-├── Cargo.lock                     Locked dependency versions
-├── Cross.toml                     Cross build image settings for Linux
-├── LICENSE                        GPLv3 license text
-├── README.md                      Project documentation
-├── TODO.md                        Outstanding work
-├── installer/RustTube.iss         Inno Setup script for the Windows installer
-├── vendor/                        Vendored proc-macro-error2 patch
+├── Cargo.toml
+├── Cargo.lock
+├── Cross.toml
+├── LICENSE
+├── README.md
+├── installer/RustTube.iss 
+├── vendor/
 └── src/
-    ├── main.rs                    App entry point and CLI flags
-    ├── api.rs                     Search, feed, channel avatar, and subscriber requests
-    ├── config.rs                  Config loading, defaults, and saving
-    ├── extractor.rs               yt-dlp format and cookie arguments
-    ├── nvidia.rs                  NVIDIA App overlay opt-out (NVAPI)
-    ├── player.rs                  Stream resolution, download, and external playback
-    ├── tools.rs                   yt-dlp and ffmpeg discovery
-    ├── util.rs                    Shared formatting helpers
-    ├── gui.rs                     Main window, tabs, lists, and settings UI
+    ├── main.rs
+    ├── api.rs
+    ├── config.rs
+    ├── extractor.rs
+    ├── nvidia.rs
+    ├── player.rs
+    ├── tools.rs
+    ├── util.r
+    ├── gui.rs
     └── gui/
-        ├── embedded.rs            Embedded stream resolution helper
-        ├── libvlc.rs              libvlc bindings and video frames
-        ├── text_input.rs          Single-line text input widget
-        └── theme.rs               Runtime color palette
+        ├── embedded.rs
+        ├── libvlc.rs
+        ├── text_input.rs
+        └── theme.rs
 ```
 
 `dist/` holds the compiled installer after a Windows release build.

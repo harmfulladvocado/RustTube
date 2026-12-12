@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use gpui::{
     actions, canvas, div, ease_in_out, img, prelude::*, px, relative, rgb, rgba, size,
@@ -106,6 +106,9 @@ struct PlayerView {
     title: String,
     url: String,
     error: Option<String>,
+    // merge progress while the audio and video streams are downloaded into one file
+    preparing: Option<f32>,
+    cache_dir: Option<std::path::PathBuf>,
     stop: Arc<AtomicBool>,
     player: Option<Arc<libvlc::VlcPlayer>>,
     frame: Option<Arc<RenderImage>>,
@@ -114,6 +117,11 @@ struct PlayerView {
     duration: f64,
     volume: f32,
     dragging: bool,
+    // target shown while the network stream catches up to a seek
+    seek_target: Option<(f64, Instant)>,
+    // a seek pauses until the new frame decodes so audio and video resume together
+    resume_after_seek: bool,
+    seek_base_count: u64,
     hovered: bool,
     controls_visible: bool,
     video_bounds: Arc<Mutex<Option<Bounds<gpui::Pixels>>>>,
@@ -132,6 +140,9 @@ impl PlayerView {
 impl Drop for PlayerView {
     fn drop(&mut self) {
         self.stop();
+        if let Some(dir) = self.cache_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -206,7 +217,7 @@ impl RustTubeApp {
     fn new(cx: &mut Context<Self>, runtime: tokio::runtime::Handle) -> Self {
         let config = Config::load().unwrap_or_default();
         theme::set(config.theme.clone());
-        let has_ffmpeg = config::ffmpeg_available();
+        let has_ffmpeg = false;
         let search_input = cx.new(|cx| TextInput::new(cx, "Search YouTube"));
         let sub_input = cx.new(|cx| TextInput::new(cx, "Channel name or UC... id"));
         let hex_input = cx.new(|cx| TextInput::new(cx, "#rrggbb"));
@@ -369,11 +380,23 @@ impl RustTubeApp {
             subtitle_font_sub,
         ];
         app._subscriptions.extend(label_subs);
+        // detect ffmpeg off the UI thread so the window opens right away
+        let runtime = app.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let has_ffmpeg = runtime
+                .spawn_blocking(config::ffmpeg_available)
+                .await
+                .unwrap_or(false);
+            this.update(cx, |this, cx| {
+                this.has_ffmpeg = has_ffmpeg;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
         app.sync_picker(cx);
         app
     }
-
-    // ---- theme -----------------------------------------------------------
 
     fn sync_picker(&mut self, cx: &mut Context<Self>) {
         let color = self.theme_field.get(&self.config.theme);
@@ -448,8 +471,6 @@ impl RustTubeApp {
         let color = theme::from_rgb(r, g, b);
         self.apply_picker(color, false, cx);
     }
-
-    // ---- actions ---------------------------------------------------------
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search_input.read(cx).text().trim().to_string();
@@ -527,10 +548,7 @@ impl RustTubeApp {
                         let avatar_items: Vec<(String, String)> = results
                             .iter()
                             .filter_map(|result| {
-                                Some((
-                                    result.author_id.clone()?,
-                                    result.author_icon.clone()?,
-                                ))
+                                Some((result.author_id.clone()?, result.author_icon.clone()?))
                             })
                             .collect();
                         this.categories[index].results = results;
@@ -595,12 +613,6 @@ impl RustTubeApp {
                         }
                         this.feed = feed;
                         this.feed_multi = multi;
-                        let thumb_ids: Vec<String> = this
-                            .feed
-                            .iter()
-                            .map(|video| video.video_id.clone())
-                            .collect();
-                        this.load_thumbnails(thumb_ids, cx);
                     }
                     Err(err) => this.status = Status::Error(err),
                 }
@@ -612,52 +624,58 @@ impl RustTubeApp {
     }
 
     fn load_thumbnails(&mut self, video_ids: Vec<String>, cx: &mut Context<Self>) {
-        let handle = self.runtime.clone();
         for video_id in video_ids {
-            if video_id.is_empty() || self.thumbnails.contains_key(&video_id) {
-                continue;
-            }
-            self.thumbnails
-                .insert(video_id.clone(), ThumbnailState::Loading);
-            let handle = handle.clone();
-            cx.spawn(async move |this, cx| {
-                let image = load_thumbnail(handle, &video_id).await;
-                this.update(cx, |this, cx| {
-                    let state = match image {
-                        Some(image) => ThumbnailState::Ready(image),
-                        None => ThumbnailState::Failed,
-                    };
-                    this.thumbnails.insert(video_id, state);
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
+            self.ensure_thumbnail(video_id, cx);
         }
     }
 
-    fn load_avatars(&mut self, items: Vec<(String, String)>, cx: &mut Context<Self>) {
-        let handle = self.runtime.clone();
-        for (key, url) in items {
-            if key.is_empty() || url.is_empty() || self.avatars.contains_key(&key) {
-                continue;
-            }
-            self.avatars.insert(key.clone(), ThumbnailState::Loading);
-            let handle = handle.clone();
-            cx.spawn(async move |this, cx| {
-                let image = load_image_url(handle, url).await;
-                this.update(cx, |this, cx| {
-                    let state = match image {
-                        Some(image) => ThumbnailState::Ready(image),
-                        None => ThumbnailState::Failed,
-                    };
-                    this.avatars.insert(key, state);
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
+    fn ensure_thumbnail(&mut self, video_id: String, cx: &mut Context<Self>) {
+        if video_id.is_empty() || self.thumbnails.contains_key(&video_id) {
+            return;
         }
+        self.thumbnails
+            .insert(video_id.clone(), ThumbnailState::Loading);
+        let handle = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let image = load_thumbnail(handle, &video_id).await;
+            this.update(cx, |this, cx| {
+                let state = match image {
+                    Some(image) => ThumbnailState::Ready(image),
+                    None => ThumbnailState::Failed,
+                };
+                this.thumbnails.insert(video_id, state);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn load_avatars(&mut self, items: Vec<(String, String)>, cx: &mut Context<Self>) {
+        for (key, url) in items {
+            self.ensure_avatar(key, url, cx);
+        }
+    }
+
+    fn ensure_avatar(&mut self, key: String, url: String, cx: &mut Context<Self>) {
+        if key.is_empty() || url.is_empty() || self.avatars.contains_key(&key) {
+            return;
+        }
+        self.avatars.insert(key.clone(), ThumbnailState::Loading);
+        let handle = self.runtime.clone();
+        cx.spawn(async move |this, cx| {
+            let image = load_image_url(handle, url).await;
+            this.update(cx, |this, cx| {
+                let state = match image {
+                    Some(image) => ThumbnailState::Ready(image),
+                    None => ThumbnailState::Failed,
+                };
+                this.avatars.insert(key, state);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn load_subs(&mut self, cx: &mut Context<Self>) {
@@ -678,11 +696,9 @@ impl RustTubeApp {
         cx.spawn(async move |this, cx| {
             let result = run_network(handle, async move {
                 let pairs = futures::future::join_all(ids.into_iter().map(|id| async move {
-                    let name = api::channel_name(&id)
-                        .await
-                        .unwrap_or_else(|| "Unknown".to_string());
-                    let icon = api::channel_avatar(&id).await;
-                    (name, id, icon)
+                    let info = api::channel_info(&id).await;
+                    let name = info.name.unwrap_or_else(|| "Unknown".to_string());
+                    (name, id, info.avatar)
                 }))
                 .await;
                 Ok::<_, anyhow::Error>(pairs)
@@ -696,14 +712,9 @@ impl RustTubeApp {
                     Ok(subs) => {
                         let avatars: Vec<(String, String)> = subs
                             .iter()
-                            .filter_map(|(_, id, icon)| {
-                                icon.clone().map(|url| (id.clone(), url))
-                            })
+                            .filter_map(|(_, id, icon)| icon.clone().map(|url| (id.clone(), url)))
                             .collect();
-                        this.subs = subs
-                            .into_iter()
-                            .map(|(name, id, _)| (name, id))
-                            .collect();
+                        this.subs = subs.into_iter().map(|(name, id, _)| (name, id)).collect();
                         this.load_avatars(avatars, cx);
                     }
                     Err(err) => this.status = Status::Error(err),
@@ -923,11 +934,17 @@ impl RustTubeApp {
 
         let generation = self.player_generation + 1;
         self.player_generation = generation;
+        let cache_dir = std::env::temp_dir()
+            .join("RustTube")
+            .join(format!("play-{}-{generation}", std::process::id()));
+        let _ = std::fs::create_dir_all(&cache_dir);
         self.player = Some(PlayerView {
             generation,
             title,
             url: url.clone(),
             error: None,
+            preparing: Some(0.0),
+            cache_dir: Some(cache_dir.clone()),
             stop: Arc::new(AtomicBool::new(false)),
             player: None,
             frame: None,
@@ -936,6 +953,9 @@ impl RustTubeApp {
             duration: duration_hint.unwrap_or(0.0),
             volume: self.config.volume,
             dragging: false,
+            seek_target: None,
+            resume_after_seek: false,
+            seek_base_count: 0,
             hovered: false,
             controls_visible: false,
             video_bounds: Arc::new(Mutex::new(None)),
@@ -953,18 +973,60 @@ impl RustTubeApp {
         let stop = self.player.as_ref().unwrap().stop.clone();
 
         cx.spawn(async move |this, cx| {
-            let result = run_network(handle.clone(), async move {
-                embedded::resolve(&url, quality, has_ffmpeg).await
-            })
-            .await;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let download_dir = cache_dir.clone();
+            let mut download = handle.spawn(async move {
+                embedded::prepare(&url, quality, has_ffmpeg, &download_dir, tx).await
+            });
 
-            let urls = match result {
-                Ok(info) => info.urls,
+            let mut channel_open = true;
+            let path = loop {
+                tokio::select! {
+                    progress = rx.recv(), if channel_open => {
+                        match progress {
+                            Some(progress) => {
+                                if stop.load(Ordering::SeqCst) {
+                                    download.abort();
+                                    let _ = std::fs::remove_dir_all(&cache_dir);
+                                    return;
+                                }
+                                this.update(cx, |this, cx| {
+                                    if this.player.as_ref().map(|p| p.generation) == Some(generation) {
+                                        if let Some(player) = this.player.as_mut() {
+                                            player.preparing = Some(progress);
+                                        }
+                                        cx.notify();
+                                    }
+                                })
+                                .ok();
+                            }
+                            None => channel_open = false,
+                        }
+                    }
+                    result = &mut download => break result,
+                }
+            };
+
+            let path = match path {
+                Ok(Ok(path)) => path,
+                Ok(Err(err)) => {
+                    this.update(cx, |this, cx| {
+                        if this.player.as_ref().map(|p| p.generation) == Some(generation) {
+                            if let Some(player) = this.player.as_mut() {
+                                player.error = Some(friendly_error(&err));
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                    return;
+                }
                 Err(err) => {
                     this.update(cx, |this, cx| {
                         if this.player.as_ref().map(|p| p.generation) == Some(generation) {
                             if let Some(player) = this.player.as_mut() {
-                                player.error = Some(err);
+                                player.error =
+                                    Some(format!("The download was interrupted. ({err})"));
                             }
                             cx.notify();
                         }
@@ -974,22 +1036,14 @@ impl RustTubeApp {
                 }
             };
 
-            let Some(video_url) = urls.first().cloned() else {
-                this.update(cx, |this, cx| {
-                    if this.player.as_ref().map(|p| p.generation) == Some(generation) {
-                        if let Some(player) = this.player.as_mut() {
-                            player.error = Some("No playable stream was returned.".into());
-                        }
-                        cx.notify();
-                    }
-                })
-                .ok();
+            if stop.load(Ordering::SeqCst) {
+                let _ = std::fs::remove_dir_all(&cache_dir);
                 return;
-            };
-            let audio_url = urls.get(1).cloned();
+            }
 
+            let mrl = file_mrl(&path);
             let open = handle.spawn_blocking(move || {
-                libvlc::VlcPlayer::open_with_audio(&video_url, audio_url.as_deref(), start_volume)
+                libvlc::VlcPlayer::open_with_audio(&mrl, None, start_volume)
             });
             let player = match open.await {
                 Ok(Ok(player)) => Arc::new(player),
@@ -1031,6 +1085,7 @@ impl RustTubeApp {
                 }
                 view.position = player.time();
                 view.paused = !player.is_playing();
+                view.preparing = None;
                 view.player = Some(player.clone());
                 cx.notify();
             })
@@ -1050,12 +1105,9 @@ impl RustTubeApp {
                     break;
                 }
                 let frame = player.take_frame();
+                let displayed = player.frame_count();
                 let position = player.time();
-                let length = if player.is_calibrated() {
-                    player.length()
-                } else {
-                    0.0
-                };
+                let length = player.length();
                 let paused = !player.is_playing();
                 let volume = player.volume();
                 let mut alive = true;
@@ -1075,9 +1127,39 @@ impl RustTubeApp {
                             changed = true;
                         }
                     }
-                    if !view.dragging && (view.position - position).abs() >= 0.001 {
-                        view.position = position;
-                        changed = true;
+                    if !view.dragging {
+                        let mut shown = position;
+                        if let Some((target, at)) = view.seek_target {
+                            let elapsed = at.elapsed();
+                            // after a seek, resume only once the video output has
+                            // shown a frame at the new position, so audio cannot
+                            // run ahead while the decoder catches up
+                            let ready = if view.resume_after_seek {
+                                (displayed > view.seek_base_count
+                                    && elapsed >= Duration::from_millis(100))
+                                    || elapsed >= Duration::from_secs(5)
+                            } else {
+                                (position - target).abs() <= 1.0
+                                    || elapsed >= Duration::from_secs(3)
+                            };
+                            if ready {
+                                view.seek_target = None;
+                                if view.resume_after_seek {
+                                    view.resume_after_seek = false;
+                                    if let Some(vlc) = view.player.as_ref() {
+                                        vlc.set_paused(false);
+                                    }
+                                    view.paused = false;
+                                    changed = true;
+                                }
+                            } else {
+                                shown = target;
+                            }
+                        }
+                        if (view.position - shown).abs() >= 0.001 {
+                            view.position = shown;
+                            changed = true;
+                        }
                     }
                     if length > 0.0 && (view.duration - length).abs() >= 0.001 {
                         view.duration = length;
@@ -1102,6 +1184,7 @@ impl RustTubeApp {
             }
 
             let _ = handle.spawn_blocking(move || drop(player)).await;
+            let _ = std::fs::remove_dir_all(&cache_dir);
         })
         .detach();
     }
@@ -1142,13 +1225,20 @@ impl RustTubeApp {
         if player.duration > 0.0 {
             target = target.min(player.duration);
         }
-        let vlc = player.player.clone();
-        if let Some(vlc) = vlc {
+        self.apply_seek(target, cx);
+    }
+
+    // Seek within the merged local file; audio and video are one stream so a
+    // plain set_time keeps them together.
+    fn apply_seek(&mut self, target: f64, cx: &mut Context<Self>) {
+        let Some(player) = self.player.as_mut() else {
+            return;
+        };
+        if let Some(vlc) = player.player.clone() {
             vlc.set_time(target);
         }
-        if let Some(player) = self.player.as_mut() {
-            player.position = target;
-        }
+        player.position = target;
+        player.seek_target = Some((target, Instant::now()));
         cx.notify();
     }
 
@@ -1174,12 +1264,10 @@ impl RustTubeApp {
             return;
         }
         let target = duration * f64::from(fraction);
-        let vlc = player.player.clone();
-        if let Some(vlc) = vlc {
-            vlc.set_time(target);
-        }
+        // preview only, the real seek happens on mouse up
         if let Some(player) = self.player.as_mut() {
             player.position = target;
+            player.seek_target = Some((target, Instant::now()));
         }
         cx.notify();
     }
@@ -1213,6 +1301,10 @@ impl RustTubeApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target = self.player.as_ref().and_then(|player| player.seek_target);
+        if let Some((target, _)) = target {
+            self.apply_seek(target, cx);
+        }
         if let Some(player) = self.player.as_mut() {
             player.dragging = false;
             player.controls_visible = player.hovered;
@@ -1673,53 +1765,88 @@ impl RustTubeApp {
     }
 
     fn render_feed(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.config.subscriptions.is_empty() {
-            return empty_state(
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::text()))
+                    .child("Feed"),
+            )
+            .child(action_button(
+                ("reload-feed", 0usize),
+                "Reload",
+                false,
+                cx.listener(|this, _event, _window, cx| this.load_feed(cx)),
+            ));
+
+        let body: AnyElement = if self.config.subscriptions.is_empty() {
+            empty_state(
                 "No subscriptions yet",
                 "Add channels from the Subscriptions tab or search.",
             )
-            .into_any_element();
-        }
-        if self.busy && self.feed.is_empty() {
-            return loading_state(&self.busy_label).into_any_element();
-        }
-        if self.feed.is_empty() {
-            return empty_state("Feed is empty", "Refresh to load the latest videos.")
-                .into_any_element();
-        }
+            .into_any_element()
+        } else if self.busy && self.feed.is_empty() {
+            loading_state(&self.busy_label).into_any_element()
+        } else if self.feed.is_empty() {
+            empty_state("Feed is empty", "Reload to load the latest videos.").into_any_element()
+        } else {
+            let count = self.feed.len();
+            let multi = self.feed_multi;
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(theme::border()))
+                .overflow_hidden()
+                .child(
+                    uniform_list(
+                        "feed",
+                        count,
+                        cx.processor(move |this, range: Range<usize>, _window, cx| {
+                            let mut rows = Vec::with_capacity(range.len());
+                            for index in range {
+                                // only fetch thumbnails for rows actually on screen
+                                if let Some(video_id) =
+                                    this.feed.get(index).map(|video| video.video_id.clone())
+                                {
+                                    this.ensure_thumbnail(video_id, cx);
+                                }
+                                rows.push(this.render_feed_row(index, multi, cx));
+                            }
+                            rows
+                        }),
+                    )
+                    .w_full()
+                    .h_full(),
+                )
+                .into_any_element()
+        };
 
-        let count = self.feed.len();
-        let multi = self.feed_multi;
         div()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .w_full()
-            .p_6()
+            .gap_3()
+            .child(header)
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .h_full()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(theme::border()))
-                    .overflow_hidden()
-                    .child(
-                        uniform_list(
-                            "feed",
-                            count,
-                            cx.processor(move |this, range: Range<usize>, _window, cx| {
-                                let mut rows = Vec::with_capacity(range.len());
-                                for index in range {
-                                    rows.push(this.render_feed_row(index, multi, cx));
-                                }
-                                rows
-                            }),
-                        )
-                        .w_full()
-                        .h_full(),
-                    ),
+                    .child(body),
             )
             .into_any_element()
     }
@@ -2452,8 +2579,7 @@ impl RustTubeApp {
         }
     }
 
-    /// Switches to `tab` and loads its data. Feed and subscriptions are
-    /// (re)loaded on entry so they never show stale or empty content.
+    /// Switches to `tab`, reloading feed and subs so they stay fresh.
     fn activate_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if self.player.is_some() {
             self.stop_player(window, cx);
@@ -2814,6 +2940,7 @@ impl RustTubeApp {
         let title = player.title.clone();
         let url = player.url.clone();
         let error = player.error.clone();
+        let preparing = player.preparing;
         let frame = player.frame.clone();
         let paused = player.paused;
         let position = player.position;
@@ -2821,6 +2948,7 @@ impl RustTubeApp {
         let volume = player.volume;
         let loaded = player.player.is_some();
         let controls_visible = player.controls_visible;
+        let seeking = player.resume_after_seek;
         let fullscreen_label = if self.fullscreen {
             "Exit fullscreen"
         } else {
@@ -3101,10 +3229,12 @@ impl RustTubeApp {
                         .object_fit(ObjectFit::Contain),
                 );
             } else {
-                let message = if loaded {
-                    "Starting playback..."
+                let message = if let Some(progress) = preparing {
+                    format!("Preparing video... {:.0}%", progress * 100.0)
+                } else if loaded {
+                    "Starting playback...".to_string()
                 } else {
-                    "Resolving stream..."
+                    "Resolving stream...".to_string()
                 };
                 video = video.child(
                     div()
@@ -3115,6 +3245,28 @@ impl RustTubeApp {
             }
             if let Some(overlay) = overlay {
                 video = video.child(overlay);
+            }
+            if seeking {
+                video = video.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .pt_3()
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .bg(rgba(0x000000aa))
+                                .text_xs()
+                                .text_color(rgba(0xffffffdd))
+                                .child("Seeking..."),
+                        ),
+                );
             }
             if let Some(controls) = controls {
                 video = video.child(controls);
@@ -3272,8 +3424,6 @@ impl Render for RustTubeApp {
     }
 }
 
-// ---- helpers -------------------------------------------------------------
-
 async fn run_network<T: Send + 'static>(
     handle: tokio::runtime::Handle,
     future: impl Future<Output = anyhow::Result<T>> + Send + 'static,
@@ -3319,6 +3469,16 @@ fn download_directory() -> std::path::PathBuf {
     base.join("RustTube")
 }
 
+// turn a local path into a VLC MRL
+fn file_mrl(path: &std::path::Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    if path.starts_with('/') {
+        format!("file://{path}")
+    } else {
+        format!("file:///{path}")
+    }
+}
+
 fn video_frame_image(frame: libvlc::VideoFrame) -> Option<RenderImage> {
     let buffer = image::RgbaImage::from_raw(frame.width, frame.height, frame.data)?;
     Some(RenderImage::new(vec![image::Frame::new(buffer)]))
@@ -3332,26 +3492,36 @@ async fn load_thumbnail(
     load_image_url(handle, url).await
 }
 
-async fn load_image_url(
-    handle: tokio::runtime::Handle,
-    url: String,
-) -> Option<Arc<RenderImage>> {
-    handle
+async fn load_image_url(handle: tokio::runtime::Handle, url: String) -> Option<Arc<RenderImage>> {
+    let _permit = image_semaphore().acquire().await.ok()?;
+    // reqwest needs the tokio reactor, so fetch there
+    let bytes = handle
         .spawn(async move {
-            let response = reqwest::get(&url).await.ok()?;
+            let response = api::http_client().get(&url).send().await.ok()?;
             if !response.status().is_success() {
                 return None;
             }
-            let bytes = response.bytes().await.ok()?;
-            decode_thumbnail(&bytes).map(Arc::new)
+            response.bytes().await.ok()
         })
         .await
-        .ok()?
+        .ok()??;
+    // decoding is CPU heavy, keep it off the async runtime
+    let image = handle
+        .spawn_blocking(move || decode_thumbnail(&bytes))
+        .await
+        .ok()??;
+    Some(Arc::new(image))
+}
+
+// limit parallel image downloads so large feeds don't flood the network
+fn image_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(12))
 }
 
 fn decode_thumbnail(bytes: &[u8]) -> Option<RenderImage> {
     let mut rgba = image::load_from_memory(bytes).ok()?.into_rgba8();
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Some(RenderImage::new(vec![image::Frame::new(rgba)]))
