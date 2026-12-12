@@ -5,7 +5,7 @@ RustTube is a YouTube desktop client built with [GPUI](https://github.com/zed-in
 ![Rust v1.97.0](https://img.shields.io/badge/Rust-v1.97.0-orange)
 ![Edition 2021](https://img.shields.io/badge/Edition-2021-orange)
 ![GPUI v0.2.2](https://img.shields.io/badge/GPUI-v0.2.2-blue)
-![RustTube v2.0.0](https://img.shields.io/badge/RustTube-v2.0.0-red)
+![RustTube v2.1.0](https://img.shields.io/badge/RustTube-v2.1.0-red)
 
 ## Table of contents
 
