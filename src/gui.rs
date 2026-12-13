@@ -516,11 +516,11 @@ impl RustTubeApp {
 
         let handle = self.runtime.clone();
         let search_type = kind.to_cli();
+        let engine = self.config.fetch_engine;
         cx.spawn(async move |this, cx| {
-            let result = run_network(
-                handle,
-                async move { api::search(&query, &search_type).await },
-            )
+            let result = run_network(handle, async move {
+                api::search(&query, &search_type, engine).await
+            })
             .await;
             this.update(cx, |this, cx| {
                 if this.search_generation != generation {
@@ -2598,6 +2598,12 @@ impl RustTubeApp {
         cx.notify();
     }
 
+    fn set_fetch_engine(&mut self, engine: config::FetchEngine, cx: &mut Context<Self>) {
+        self.config.fetch_engine = engine;
+        let _ = self.config.save();
+        cx.notify();
+    }
+
     fn set_toggle(&mut self, kind: Toggle, value: bool, cx: &mut Context<Self>) {
         match kind {
             Toggle::Info => self.config.show_info = value,
@@ -2670,6 +2676,12 @@ impl RustTubeApp {
                         "Video quality",
                         "Maximum height for playback and downloads.",
                         quality_pills(self.config.quality(), cx),
+                    ))
+                    .child(divider())
+                    .child(setting_row(
+                        "Search engine",
+                        "Search results and external stream links. The built-in player and downloads use yt-dlp.",
+                        engine_pills(self.config.fetch_engine, cx),
                     ))
                     .child(divider())
                     .child(setting_row(
@@ -3868,6 +3880,42 @@ fn player_pills(current: config::PlayerKind, cx: &mut Context<RustTubeApp>) -> i
                     .child(kind.label())
             }),
     )
+}
+
+fn engine_pills(current: config::FetchEngine, cx: &mut Context<RustTubeApp>) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .children(config::FetchEngine::ALL.into_iter().map(move |engine| {
+            let active = engine == current;
+            div()
+                .id(("engine", engine as usize))
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .text_xs()
+                .cursor_pointer()
+                .border_1()
+                .when(active, |pill| {
+                    pill.bg(rgb(theme::accent_soft()))
+                        .border_color(rgb(theme::accent()))
+                        .text_color(rgb(theme::accent()))
+                })
+                .when(!active, |pill| {
+                    pill.bg(rgb(theme::surface_alt()))
+                        .border_color(rgb(theme::border()))
+                        .text_color(rgb(theme::text_muted()))
+                })
+                .hover(|pill| {
+                    pill.border_color(rgb(theme::border_strong()))
+                        .text_color(rgb(theme::text()))
+                })
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.set_fetch_engine(engine, cx);
+                }))
+                .child(engine.label())
+        }))
 }
 
 fn desc_stepper(lines: usize, cx: &mut Context<RustTubeApp>) -> impl IntoElement {

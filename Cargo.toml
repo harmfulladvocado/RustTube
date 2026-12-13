@@ -1,6 +1,6 @@
 [package]
 name = "RustTube"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 
 [dependencies]
@@ -9,6 +9,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 rusty_ytdl = { version = "0.7", features = ["search"] }
+rustypipe = { version = "0.11", default-features = false, features = ["rustls-tls-webpki-roots"] }
 dirs = "5.0"
 anyhow = "1.0"
 futures = "0.3.34"

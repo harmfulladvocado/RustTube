@@ -1,11 +1,14 @@
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::config::{Config, PlayerKind};
+use rustypipe::param::StreamFilter;
+
+use crate::api;
+use crate::config::{Config, FetchEngine, PlayerKind};
 use crate::extractor::{format_selector, push_cookie_args};
 
 // keep console tools from flashing a terminal window
@@ -20,7 +23,7 @@ fn no_window(command: &mut Command) -> &mut Command {
 
 /// Resolves the stream and launches the external player without waiting for it.
 pub async fn play_background(url: &str, conf: &Config, has_ffmpeg: bool) -> Result<()> {
-    let stream = resolve_stream_urls(url, conf.quality(), has_ffmpeg).await?;
+    let stream = resolve_stream_urls(url, conf.quality(), has_ffmpeg, conf.fetch_engine).await?;
     spawn_player(&stream.urls, has_ffmpeg, conf.external_player)?;
     Ok(())
 }
@@ -167,8 +170,47 @@ pub(crate) async fn resolve_stream_urls(
     url: &str,
     quality: u32,
     has_ffmpeg: bool,
+    engine: FetchEngine,
 ) -> Result<StreamInfo> {
-    resolve_stream(url, format_selector(quality, has_ffmpeg)).await
+    match engine {
+        FetchEngine::NewPipe => resolve_newpipe_stream(url, quality).await,
+        FetchEngine::RustyYtdl | FetchEngine::YtDlp => {
+            resolve_stream(url, format_selector(quality, has_ffmpeg)).await
+        }
+    }
+}
+
+async fn resolve_newpipe_stream(url: &str, quality: u32) -> Result<StreamInfo> {
+    let video_id = video_id(url).context("Could not find a video ID in the URL.")?;
+    let player = api::rustypipe()?
+        .query()
+        .player(video_id)
+        .await
+        .map_err(|err| anyhow!("NewPipe could not resolve a stream.\n{err}"))?;
+
+    let filter = StreamFilter::new().video_max_res(quality);
+    let (video, audio) = player.select_video_audio_stream(&filter);
+
+    let mut urls = Vec::with_capacity(2);
+    if let Some(video) = video {
+        urls.push(video.url.clone());
+    }
+    if let Some(audio) = audio {
+        urls.push(audio.url.clone());
+    }
+    if urls.is_empty() {
+        anyhow::bail!("NewPipe returned no stream URLs for this video.");
+    }
+
+    Ok(StreamInfo {
+        urls,
+        _duration: Some(f64::from(player.details.duration)),
+    })
+}
+
+fn video_id(url: &str) -> Option<&str> {
+    let id = url.split("watch?v=").nth(1)?;
+    Some(id.split(['&', '#']).next().unwrap_or(id))
 }
 
 async fn resolve_stream(url: &str, selector: String) -> Result<StreamInfo> {
