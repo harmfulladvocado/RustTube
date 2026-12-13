@@ -24,6 +24,32 @@ impl PlayerKind {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum FetchEngine {
+    #[default]
+    RustyYtdl,
+    #[serde(rename = "newpipe")]
+    NewPipe,
+    YtDlp,
+}
+
+impl FetchEngine {
+    pub const ALL: [FetchEngine; 3] = [
+        FetchEngine::RustyYtdl,
+        FetchEngine::NewPipe,
+        FetchEngine::YtDlp,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RustyYtdl => "rusty-ytdl",
+            Self::NewPipe => "NewPipe",
+            Self::YtDlp => "yt-dlp",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum SidebarItem {
@@ -161,6 +187,9 @@ pub struct Config {
     /// Which external player to prefer when external playback is on.
     #[serde(default)]
     pub external_player: PlayerKind,
+    /// Where search results and stream links come from.
+    #[serde(default)]
+    pub fetch_engine: FetchEngine,
     /// Built-in player volume from 0.0 to 1.0.
     #[serde(default = "default_volume")]
     pub volume: f32,
@@ -195,6 +224,7 @@ impl Default for Config {
             lazy_categories: true,
             use_external_player: false,
             external_player: PlayerKind::Mpv,
+            fetch_engine: FetchEngine::RustyYtdl,
             volume: default_volume(),
             sidebar: SidebarConfig::default(),
             subtitles: SubtitleConfig::default(),
