@@ -36,11 +36,11 @@ RustTube is a YouTube desktop client built with [GPUI](https://github.com/zed-in
 
 ## Installation
 
-Prebuilt binaries and installers are attached to every [GitHub Release](https://github.com/harmfulladvocado/RustTube/releases).
+Prebuilt binaries and installers are attached to every [GitHub Release](https://github.com/HarmfulAvocado/RustTube/releases).
 
 ### Windows
 
-1. Open the [Releases](https://github.com/harmfulladvocado/RustTube/releases) page and download the latest `RustTube-windows-x86_64-setup.exe`.
+1. Open the [Releases](https://github.com/HarmfulAvocado/RustTube/releases) page and download the latest `RustTube-windows-x86_64-setup.exe`.
 2. Run the installer. It installs per user (into `%LOCALAPPDATA%\Programs\RustTube`), so administrator rights are not required. It can optionally create a desktop shortcut and add the install folder to your user `PATH`.
 3. Launch RustTube from the Start menu or the desktop shortcut.
 
@@ -50,7 +50,7 @@ The executable is not code-signed, so Windows SmartScreen may show a warning on 
 
 A self-extracting Linux installer and a standalone binary are attached to every release. The installer installs per user, so it does not need root access.
 
-1. Download `RustTube-linux-x86_64-setup.run` from the [Releases](https://github.com/harmfulladvocado/RustTube/releases) page.
+1. Download `RustTube-linux-x86_64-setup.run` from the [Releases](https://github.com/HarmfulAvocado/RustTube/releases) page.
 2. Make it executable and run it.
 
 ```bash
@@ -103,7 +103,7 @@ Runtime requirements are listed under [Runtime tools](#runtime-tools).
 1. Clone the repository and build the release binary:
 
 ```bash
-git clone https://github.com/harmfulladvocado/RustTube.git
+git clone https://github.com/HarmfulAvocado/RustTube.git
 cd RustTube
 cargo build --release
 ```
